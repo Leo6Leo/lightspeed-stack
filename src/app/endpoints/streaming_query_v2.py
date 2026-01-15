@@ -1,19 +1,19 @@
 """Streaming query handler using Responses API (v2)."""
 
+import json
 import logging
-from typing import Annotated, Any, AsyncIterator, Optional, cast
+from typing import Annotated, Any, AsyncIterator, cast
+
+# Debug file logging
+def debug_log(msg: str) -> None:
+    with open("/tmp/agent_debug.log", "a") as f:
+        f.write(f"{msg}\n")
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from llama_stack.apis.agents.openai_responses import (
-    OpenAIResponseContentPartOutputText,
-    OpenAIResponseMessage,
     OpenAIResponseObject,
     OpenAIResponseObjectStream,
-    OpenAIResponseObjectStreamResponseCompleted,
-    OpenAIResponseObjectStreamResponseContentPartAdded,
-    OpenAIResponseObjectStreamResponseOutputTextDelta,
-    OpenAIResponseOutputMessageContentOutputText,
 )
 from llama_stack_client import AsyncLlamaStackClient
 
@@ -59,10 +59,7 @@ from utils.endpoints import (
 from utils.quota import consume_tokens, get_available_quotas
 from utils.suid import normalize_conversation_id, to_llama_stack_conversation_id
 from utils.mcp_headers import mcp_headers_dependency
-from utils.shields import (
-    append_turn_to_conversation,
-    run_shield_moderation,
-)
+from utils.shields import detect_shield_violations, get_available_shields
 from utils.token_counter import TokenCounter
 from utils.transcripts import store_transcript
 from utils.types import ToolCallSummary, TurnSummary
@@ -130,7 +127,8 @@ def create_responses_response_generator(  # pylint: disable=too-many-locals,too-
 
         # Accumulators for Responses API
         text_parts: list[str] = []
-        tool_item_registry: dict[str, dict[str, str]] = {}
+        tool_item_registry: dict[str, dict[str, Any]] = {}
+        pending_tool_args: dict[str, dict[str, Any]] = {}  # Store args until name is known
         emitted_turn_complete = False
 
         # Use the conversation_id from context (either provided or newly created)
@@ -138,12 +136,13 @@ def create_responses_response_generator(  # pylint: disable=too-many-locals,too-
         start_event_emitted = False
 
         # Track the latest response object from response.completed event
-        latest_response_object: Optional[Any] = None
+        latest_response_object: Any | None = None
 
         logger.debug("Starting streaming response (Responses API) processing")
 
         async for chunk in turn_response:
             event_type = getattr(chunk, "type", None)
+            debug_log(f"AGENT_DEBUG event: type={event_type}")
             logger.debug("Processing chunk %d, type: %s", chunk_id, event_type)
 
             # Emit start event on first chunk (conversation_id is always set at this point)
@@ -194,15 +193,57 @@ def create_responses_response_generator(  # pylint: disable=too-many-locals,too-
             elif event_type == "response.output_item.added":
                 item = getattr(chunk, "item", None)
                 item_type = getattr(item, "type", None)
-                if item and item_type == "function_call":
+                debug_log(f"AGENT_DEBUG output_item.added: type={item_type}, item={({k: getattr(item, k, None) for k in ['id', 'name', 'tool_name', 'call_id', 'type']} if item else None)}")
+                # Handle both function_call and mcp_call types
+                if item and item_type in ("function_call", "mcp_call", "tool_call"):
                     item_id = getattr(item, "id", "")
-                    name = getattr(item, "name", "function_call")
+                    # Try multiple attributes to get the tool name
+                    name = (
+                        getattr(item, "name", None) or 
+                        getattr(item, "tool_name", None) or
+                        getattr(item, "function_name", None) or
+                        item_type
+                    )
                     call_id = getattr(item, "call_id", item_id)
                     if item_id:
                         tool_item_registry[item_id] = {
                             "name": name,
                             "call_id": call_id,
                         }
+                        debug_log(f"AGENT_DEBUG registered tool: item_id={item_id}, name={name}, call_id={call_id}")
+                        
+                        # Check if we have pending arguments for this tool
+                        if item_id in pending_tool_args:
+                            pending = pending_tool_args.pop(item_id)
+                            parsed_args = pending.get("parsed_args", {})
+                            
+                            # NOW emit the complete tool_call event with correct name
+                            yield format_stream_data(
+                                {
+                                    "event": "tool_call",
+                                    "data": {
+                                        "id": chunk_id,
+                                        "token": {
+                                            "tool_name": name,
+                                            "arguments": parsed_args,
+                                        },
+                                    },
+                                }
+                            )
+                            debug_log(f"AGENT_DEBUG emitted tool_call (deferred): name={name}, id={chunk_id}")
+                            
+                            # Store for tool_result correlation
+                            tool_item_registry[item_id]["assigned_chunk_id"] = chunk_id
+                            chunk_id += 1
+                            
+                            summary.tool_calls.append(
+                                ToolCallSummary(
+                                    id=call_id,
+                                    name=name,
+                                    args=parsed_args if isinstance(parsed_args, dict) else {},
+                                    type="tool_call",
+                                )
+                            )
 
             # Stream tool call arguments as tool_call events
             elif event_type == "response.function_call_arguments.delta":
@@ -219,29 +260,138 @@ def create_responses_response_generator(  # pylint: disable=too-many-locals,too-
                 )
                 chunk_id += 1
 
-            # Finalize tool call arguments and append to summary
+            # Finalize tool call arguments and emit complete tool_call event
             elif event_type in (
                 "response.function_call_arguments.done",
                 "response.mcp_call.arguments.done",
             ):
                 item_id = getattr(chunk, "item_id", "")
                 arguments = getattr(chunk, "arguments", "")
+                # Also try to get tool name directly from chunk
+                chunk_name = getattr(chunk, "name", None) or getattr(chunk, "tool_name", None)
+                debug_log(f"AGENT_DEBUG arguments.done: item_id={item_id}, chunk_name={chunk_name}, registry_keys={list(tool_item_registry.keys())}, chunk={({k: getattr(chunk, k, None) for k in ['item_id', 'name', 'tool_name', 'arguments']})}")
+                
+                # Parse arguments if they're a JSON string
+                parsed_args = arguments
+                if isinstance(arguments, str):
+                    try:
+                        parsed_args = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                
                 meta = tool_item_registry.get(item_id, {})
-                summary.tool_calls.append(
-                    ToolCallSummary(
-                        id=meta.get("call_id", item_id or "unknown"),
-                        name=meta.get("name", "tool_call"),
-                        args=(
-                            arguments if isinstance(arguments, dict) else {}
-                        ),  # Handle non-dict arguments
-                        type="tool_call",
+                
+                # If tool is already in registry, emit immediately
+                if item_id in tool_item_registry and meta.get("name"):
+                    tool_name = meta.get("name")
+                    call_id = meta.get("call_id", item_id or "unknown")
+                    
+                    # Emit complete tool_call event with tool_name for frontend
+                    yield format_stream_data(
+                        {
+                            "event": "tool_call",
+                            "data": {
+                                "id": chunk_id,
+                                "token": {
+                                    "tool_name": tool_name,
+                                    "arguments": parsed_args,
+                                },
+                            },
+                        }
                     )
-                )
+                    debug_log(f"AGENT_DEBUG emitted tool_call (immediate): name={tool_name}, id={chunk_id}")
+                    
+                    # Store for tool_result correlation
+                    tool_item_registry[item_id]["assigned_chunk_id"] = chunk_id
+                    chunk_id += 1
+                    
+                    summary.tool_calls.append(
+                        ToolCallSummary(
+                            id=call_id,
+                            name=tool_name,
+                            args=parsed_args if isinstance(parsed_args, dict) else {},
+                            type="tool_call",
+                        )
+                    )
+                else:
+                    # Tool not in registry yet - store args for later
+                    debug_log(f"AGENT_DEBUG storing pending args for item_id={item_id}")
+                    pending_tool_args[item_id] = {
+                        "parsed_args": parsed_args,
+                    }
+
+            # Handle tool result when output item is done
+            elif event_type == "response.output_item.done":
+                item = getattr(chunk, "item", None)
+                if item:
+                    item_type = getattr(item, "type", None)
+                    item_id = getattr(item, "id", "")
+                    debug_log(f"AGENT_DEBUG output_item.done: type={item_type}, item={({k: getattr(item, k, None) for k in ['id', 'name', 'tool_name', 'call_id', 'type', 'output']} if item else None)}")
+                    
+                    # Check if this is a tool result (function_call_output or mcp_call with output)
+                    if item_type == "function_call_output":
+                        output = getattr(item, "output", "")
+                        call_id_ref = getattr(item, "call_id", "")
+                        
+                        # Find the corresponding tool call
+                        tool_name = "unknown_tool"
+                        assigned_id = chunk_id
+                        debug_log(f"AGENT_DEBUG looking for call_id_ref={call_id_ref} in registry={tool_item_registry}")
+                        for tid, tmeta in tool_item_registry.items():
+                            if tmeta.get("call_id") == call_id_ref:
+                                tool_name = tmeta.get("name", "unknown_tool")
+                                assigned_id = tmeta.get("assigned_chunk_id", chunk_id)
+                                debug_log(f"AGENT_DEBUG found match: tool_name={tool_name}, assigned_id={assigned_id}")
+                                break
+                        
+                        # Emit tool_result event
+                        debug_log(f"AGENT_DEBUG emitting tool_result: id={assigned_id}, tool_name={tool_name}")
+                        yield format_stream_data(
+                            {
+                                "event": "tool_result",
+                                "data": {
+                                    "id": assigned_id,
+                                    "token": {
+                                        "tool_name": tool_name,
+                                        "response": output,
+                                    },
+                                },
+                            }
+                        )
+                    
+                    # Handle mcp_call with output (MCP tool result)
+                    elif item_type == "mcp_call":
+                        output = getattr(item, "output", "")
+                        if output:  # Only emit if there's actual output
+                            # Get tool info from registry using item_id
+                            meta = tool_item_registry.get(item_id, {})
+                            tool_name = meta.get("name") or getattr(item, "name", None) or "unknown_tool"
+                            assigned_id = meta.get("assigned_chunk_id", chunk_id)
+                            
+                            debug_log(f"AGENT_DEBUG emitting tool_result for mcp_call: id={assigned_id}, tool_name={tool_name}")
+                            yield format_stream_data(
+                                {
+                                    "event": "tool_result",
+                                    "data": {
+                                        "id": assigned_id,
+                                        "token": {
+                                            "tool_name": tool_name,
+                                            "response": output,
+                                        },
+                                    },
+                                }
+                            )
 
             # Completed response - capture final text and response object
             elif event_type == "response.completed":
                 # Capture the response object for token usage extraction
                 latest_response_object = getattr(chunk, "response", None)
+
+                # Check for shield violations in the completed response
+                if latest_response_object:
+                    output = getattr(latest_response_object, "output", None)
+                    if output is not None:
+                        detect_shield_violations(output)
 
                 if not emitted_turn_complete:
                     final_message = summary.llm_response or "".join(text_parts)
@@ -260,6 +410,9 @@ def create_responses_response_generator(  # pylint: disable=too-many-locals,too-
                     chunk_id += 1
                     emitted_turn_complete = True
 
+            # Log MCP-related events we might be missing
+            elif event_type and "mcp" in event_type.lower():
+                debug_log(f"AGENT_DEBUG unhandled MCP event: type={event_type}, chunk_attrs={({k: getattr(chunk, k, None) for k in dir(chunk) if not k.startswith('_')})}")
             # Ignore other event types for now; could add heartbeats if desired
 
         logger.debug(
@@ -372,7 +525,7 @@ async def retrieve_response(  # pylint: disable=too-many-locals
     model_id: str,
     query_request: QueryRequest,
     token: str,
-    mcp_headers: Optional[dict[str, dict[str, str]]] = None,
+    mcp_headers: dict[str, dict[str, str]] | None = None,
 ) -> tuple[AsyncIterator[OpenAIResponseObjectStream], str]:
     """
     Retrieve response from LLMs and agents.
@@ -397,6 +550,9 @@ async def retrieve_response(  # pylint: disable=too-many-locals
         tuple: A tuple containing the streaming response object
         and the conversation ID.
     """
+    # List available shields for Responses API
+    available_shields = await get_available_shields(client)
+
     # use system prompt from request or default one
     system_prompt = get_system_prompt(query_request, configuration)
     logger.debug("Using system prompt: %s", system_prompt)
@@ -441,18 +597,6 @@ async def retrieve_response(  # pylint: disable=too-many-locals
             conversation_id,
         )
 
-    # Run shield moderation before calling LLM
-    moderation_result = await run_shield_moderation(client, input_text)
-    if moderation_result.blocked:
-        violation_message = moderation_result.message or ""
-        await append_turn_to_conversation(
-            client, llama_stack_conv_id, input_text, violation_message
-        )
-        return (
-            create_violation_stream(violation_message, moderation_result.shield_model),
-            normalize_conversation_id(conversation_id),
-        )
-
     create_params: dict[str, Any] = {
         "input": input_text,
         "model": model_id,
@@ -463,58 +607,14 @@ async def retrieve_response(  # pylint: disable=too-many-locals
         "conversation": llama_stack_conv_id,
     }
 
+    # Add shields to extra_body if available
+    if available_shields:
+        create_params["extra_body"] = {"guardrails": available_shields}
+
     response = await client.responses.create(**create_params)
     response_stream = cast(AsyncIterator[OpenAIResponseObjectStream], response)
-
+    # async for chunk in response_stream:
+    #     logger.error("Chunk: %s", chunk.model_dump_json())
+    # Return the normalized conversation_id
+    # The response_generator will emit it in the start event
     return response_stream, normalize_conversation_id(conversation_id)
-
-
-async def create_violation_stream(
-    message: str,
-    shield_model: Optional[str] = None,
-) -> AsyncIterator[OpenAIResponseObjectStream]:
-    """Generate a minimal streaming response for cases where input is blocked by a shield.
-
-    This yields only the essential streaming events to indicate that the input was rejected.
-    Dummy item identifiers are used solely for protocol compliance and are not used later.
-    """
-    response_id = "resp_shield_violation"
-
-    # Content part added (triggers empty initial token)
-    yield OpenAIResponseObjectStreamResponseContentPartAdded(
-        content_index=0,
-        response_id=response_id,
-        item_id="msg_shield_violation_1",
-        output_index=0,
-        part=OpenAIResponseContentPartOutputText(text=""),
-        sequence_number=0,
-    )
-
-    # Text delta
-    yield OpenAIResponseObjectStreamResponseOutputTextDelta(
-        content_index=1,
-        delta=message,
-        item_id="msg_shield_violation_2",
-        output_index=1,
-        sequence_number=1,
-    )
-
-    # Completed response
-    yield OpenAIResponseObjectStreamResponseCompleted(
-        response=OpenAIResponseObject(
-            id=response_id,
-            created_at=0,  # not used
-            model=shield_model or "shield",
-            output=[
-                OpenAIResponseMessage(
-                    id="msg_shield_violation_3",
-                    content=[
-                        OpenAIResponseOutputMessageContentOutputText(text=message)
-                    ],
-                    role="assistant",
-                    status="completed",
-                )
-            ],
-            status="completed",
-        )
-    )
